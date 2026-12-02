@@ -4,6 +4,11 @@ from torchmil.nn import (
     TransformerEncoder,
 )
 from torchmil.nn.utils import get_feat_dim
+from torchmil.models.mil_model import (
+    compute_criterion_loss,
+    init_criterion,
+    squeeze_binary_logits,
+)
 
 
 class IIBMIL(torch.nn.Module):
@@ -52,17 +57,15 @@ class IIBMIL(torch.nn.Module):
             criterion: Loss function. By default, Binary Cross-Entropy loss from logits.
         """
         super().__init__()
-        if n_outputs > 1:
-            raise ValueError("IIBMIL only supports binary classification (n_outputs=1).")
         self.num_outputs = n_outputs
-        self.criterion = criterion
+        self.criterion = init_criterion(n_outputs, criterion)
         self.feat_ext = feat_ext
 
         feat_dim = get_feat_dim(feat_ext, in_shape)
 
         self.register_buffer(
             "prototypes",
-            torch.zeros(2, att_dim),
+            torch.zeros(max(2, n_outputs), att_dim),
         )
 
         if feat_dim != att_dim:
@@ -96,7 +99,7 @@ class IIBMIL(torch.nn.Module):
         # self.decoder = IIBMILDecoder(att_dim, n_layers_decoder, n_heads, use_mlp_decoder)
 
         # self.inst_classifier = torch.nn.Linear(att_dim, 1)
-        self.inst_classifier = torch.nn.Linear(att_dim, 1)
+        self.inst_classifier = torch.nn.Linear(att_dim, n_outputs)
         # self.bag_classifier = torch.nn.Linear(n_queries * att_dim, 1)
         self.bag_classifier = torch.nn.Linear(att_dim, n_outputs)
 
@@ -111,7 +114,7 @@ class IIBMIL(torch.nn.Module):
 
         Arguments:
             X_enc: Instance embeddings of shape `(batch_size, bag_size, att_dim)`.
-            y_pred: Instance label logits of shape `(batch_size, bag_size)`.
+            y_pred: Instance logits of shape `(batch_size, bag_size)` for binary classification or `(batch_size, bag_size, n_outputs)` for multiclass classification.
             mask: Mask of shape `(batch_size, bag_size)`.
 
         Returns:
@@ -121,15 +124,14 @@ class IIBMIL(torch.nn.Module):
 
         # (batch_size * bag_size, dim)
         X_enc = X_enc.view(batch_size * bag_size, -1)
-        y_pred = y_pred.view(batch_size * bag_size)  # (batch_size * bag_size)
+        y_pred = squeeze_binary_logits(
+            y_pred.reshape(batch_size * bag_size, self.num_outputs), self.num_outputs
+        )
 
         if mask is not None:
             # (batch_size * bag_size)
             mask = mask.view(batch_size * bag_size).bool()
-            y_pred = torch.masked_select(
-                y_pred,
-                mask,
-            )
+            y_pred = y_pred[mask]
             X_enc = torch.masked_select(
                 X_enc,
                 mask.unsqueeze(-1).repeat(1, X_enc.shape[-1]),
@@ -149,7 +151,9 @@ class IIBMIL(torch.nn.Module):
         pseudo_labels = pseudo_labels.type(torch.float32)  # (batch_size * bag_size)
 
         # compute instance loss
-        loss_instance = self.criterion(y_pred, pseudo_labels)  # (1,)
+        loss_instance = compute_criterion_loss(
+            self.criterion, y_pred, pseudo_labels, self.num_outputs
+        )
 
         return loss_instance
 
@@ -178,16 +182,15 @@ class IIBMIL(torch.nn.Module):
 
         # (batch_size * bag_size, dim)
         X_enc = X_enc.view(batch_size * bag_size, -1)
-        y_pred = y_pred.view(batch_size * bag_size)  # (batch_size * bag_size)
+        y_pred = squeeze_binary_logits(
+            y_pred.reshape(batch_size * bag_size, self.num_outputs), self.num_outputs
+        )
 
         if mask is not None:
             mask = mask.view(batch_size * bag_size)  # (batch_size * bag_size)
             mask = mask.bool()
 
-            y_pred = torch.masked_select(
-                y_pred,
-                mask,
-            )  # (batch_size * bag_size,)
+            y_pred = y_pred[mask]
 
             X_enc = torch.masked_select(
                 X_enc,
@@ -195,6 +198,15 @@ class IIBMIL(torch.nn.Module):
             ).reshape(-1, emb_dim)  # (batch_size * bag_size, dim)
 
         k = y_pred.shape[0] // 10
+        if self.num_outputs > 1:
+            for class_idx in range(self.num_outputs):
+                indices = torch.topk(y_pred[:, class_idx], k).indices
+                for embedding in X_enc[indices]:
+                    self.prototypes[class_idx] = (
+                        self.prototypes[class_idx] * proto_m + (1 - proto_m) * embedding
+                    )
+            return
+
         _, index_0 = torch.topk(
             y_pred,
             k,
@@ -241,15 +253,15 @@ class IIBMIL(torch.nn.Module):
             return_X_enc: If True, returns instance embeddings in addition to `Y_pred`.
 
         Returns:
-            Y_pred: Bag label logits of shape `(batch_size,)`.
-            y_inst_pred: Only returned when `return_inst_pred=True`. Instance label logits of shape `(batch_size, bag_size)`.
+            Y_pred: Bag label logits of shape `(batch_size,)` for binary classification or `(batch_size, n_outputs)` for multiclass classification.
+            y_inst_pred: Only returned when `return_inst_pred=True`. Instance logits of shape `(batch_size, bag_size)` for binary classification or `(batch_size, bag_size, n_outputs)` for multiclass classification.
             X_enc: Only returned when `return_X_enc=True`. Instance embeddings of shape `(batch_size, bag_size, att_dim)`.
         """
 
         X = self.feat_ext(X)  # (batch_size, bag_size, feat_dim)
         X_enc = self.encoder(X, mask)  # (batch_size, bag_size, att_dim)
 
-        y_pred = self.inst_classifier(X_enc).squeeze(-1)  # (batch_size, bag_size,)
+        y_pred = squeeze_binary_logits(self.inst_classifier(X_enc), self.num_outputs)
 
         cls_token = self.cls_token.repeat(X.size(0), 1, 1)  # (batch_size, 1, att_dim)
         Z = torch.cat([cls_token, X_enc], dim=1)  # (batch_size, bag_size + 1, att_dim)
@@ -258,7 +270,7 @@ class IIBMIL(torch.nn.Module):
         Z = self.decoder(Z, mask)  # (batch_size, bag_size + 1, att_dim)
         z = Z[:, 0]  # (batch_size, att_dim)
 
-        Y_pred = self.bag_classifier(z).squeeze(-1)  # (batch_size,)
+        Y_pred = squeeze_binary_logits(self.bag_classifier(z), self.num_outputs)
 
         if return_inst_pred:
             if return_X_enc:
@@ -286,14 +298,14 @@ class IIBMIL(torch.nn.Module):
             mask: Mask of shape `(batch_size, bag_size)`.
 
         Returns:
-            Y_pred: Bag label logits of shape `(batch_size,)`.
+            Y_pred: Bag label logits of shape `(batch_size,)` for binary classification or `(batch_size, n_outputs)` for multiclass classification.
             loss_dict: Dictionary containing the loss value.
         """
         Y_pred, y_pred, X_enc = self.forward(
             X, mask, return_inst_pred=True, return_X_enc=True
         )
         inst_loss = self._inst_loss(X_enc, y_pred, mask)
-        crit_loss = self.criterion(Y_pred.float(), Y.float().view_as(Y_pred))
+        crit_loss = compute_criterion_loss(self.criterion, Y_pred, Y, self.num_outputs)
         crit_name = self.criterion.__class__.__name__
 
         return Y_pred, {crit_name: crit_loss, "InstLoss": inst_loss}
@@ -310,7 +322,7 @@ class IIBMIL(torch.nn.Module):
             return_inst_pred: If `True`, returns instance labels predictions, in addition to bag label predictions.
 
         Returns:
-            Y_pred: Bag label logits of shape `(batch_size,)`.
+            Y_pred: Bag label logits of shape `(batch_size,)` for binary classification or `(batch_size, n_outputs)` for multiclass classification.
             y_inst_pred: If `return_inst_pred=True`, returns instance labels predictions of shape `(batch_size, bag_size)`.
         """
         return self.forward(X, mask, return_inst_pred=return_inst_pred)

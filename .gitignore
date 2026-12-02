@@ -176,6 +176,8 @@ output/
 results/
 wandb/
 
+/running_experiments/
+
 upload_datasets/output/
 upload_datasets/prueba_dataset/
 

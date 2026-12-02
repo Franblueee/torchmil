@@ -76,13 +76,8 @@ def test_iibmil(sample_iibmil_data):
     assert Y_pred.shape == (X.shape[0],), "Output shape should be (batch_size,)"
 
 
-def test_iibmil_rejects_multiclass(sample_iibmil_data):
-    X, Y, mask, input_shape = sample_iibmil_data
-
-    model_binary = IIBMIL(in_shape=input_shape, n_outputs=1)
-    assert model_binary.num_outputs == 1
-    Y_pred = model_binary(X, mask)
-    assert Y_pred.shape == (2,)
-
-    with pytest.raises(ValueError, match="only supports binary classification"):
-        IIBMIL(in_shape=input_shape, n_outputs=3)
+def test_iibmil_supports_multiclass(sample_iibmil_data):
+    X, _, mask, input_shape = sample_iibmil_data
+    model = IIBMIL(in_shape=input_shape, n_outputs=3)
+    assert model.num_outputs == 3
+    assert model(X, mask).shape == (2, 3)

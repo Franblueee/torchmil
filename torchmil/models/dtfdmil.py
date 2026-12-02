@@ -2,6 +2,11 @@ import torch
 import numpy as np
 
 from torchmil.models import MILModel
+from torchmil.models.mil_model import (
+    compute_criterion_loss,
+    init_criterion,
+    squeeze_binary_logits,
+)
 from torchmil.nn import AttentionPool, LazyLinear
 from torchmil.nn.utils import get_feat_dim
 
@@ -53,15 +58,14 @@ class DTFDMIL(MILModel):
             n_groups: Number of groups to split the bag instances.
             distill_mode: Distillation mode. Possible values: 'maxmin', 'max', 'afs'.
             feat_ext: Feature extractor.
-            n_outputs: Number of outputs. DTFDMIL only supports 1 output for binary classification.
+            n_outputs: Number of outputs. By default, 1 (binary classification).
             criterion: Loss function. By default, Binary Cross-Entropy loss from logits.
         """
 
         super(DTFDMIL, self).__init__()
-        if n_outputs > 1:
-            raise ValueError("DTFDMIL only supports binary classification (n_outputs=1).")
+        self.num_outputs = n_outputs
         self.feat_ext = feat_ext
-        self.criterion = criterion
+        self.criterion = init_criterion(n_outputs, criterion)
         self.n_groups = n_groups
         self.distill_mode = distill_mode
 
@@ -76,10 +80,10 @@ class DTFDMIL(MILModel):
             feat_dim = None
 
         self.attention_pool = AttentionPool(in_dim=feat_dim, att_dim=att_dim)
-        self.classifier = LazyLinear(feat_dim, 1)
+        self.classifier = LazyLinear(feat_dim, n_outputs)
 
         self.u_attention_pool = AttentionPool(in_dim=feat_dim, att_dim=att_dim)
-        self.u_classifier = LazyLinear(feat_dim, 1)
+        self.u_classifier = LazyLinear(feat_dim, n_outputs)
 
     def _cam_1d(self, classifier, features):
         tweight = list(classifier.parameters())[-2]
@@ -103,7 +107,7 @@ class DTFDMIL(MILModel):
             return_inst_cam: If True, returns instance-level CAM values in addition to `Y_pred`.
 
         Returns:
-            Y_pred: Bag label logits of shape `(batch_size,)`.
+            Y_pred: Bag label logits of shape `(batch_size,)` for binary classification or `(batch_size, n_outputs)` for multiclass classification.
             inst_cam: Only returned when `return_inst_cam=True`. Instance-level CAM values of shape (batch_size, bag_size).
         """
 
@@ -140,18 +144,28 @@ class DTFDMIL(MILModel):
             inst_cam = self._cam_1d(
                 self.classifier, X_chunk
             )  # (batch_size, 1, chunk_size)
-            inst_cam = inst_cam.squeeze(1)  # (batch_size, chunk_size)
+            inst_cam = squeeze_binary_logits(
+                inst_cam.transpose(1, 2), self.num_outputs
+            )  # (batch_size, chunk_size[, n_outputs])
             inst_cam_list.append(inst_cam)
 
             if self.distill_mode == "afs":
                 pseudo_feat = z.unsqueeze(1)  # (batch_size, 1, feat_dim)
             else:
-                inst_cam_max = inst_cam.masked_fill(
-                    ~mask_chunk, -1e9
-                )  # (batch_size, chunk_size)
-                inst_cam_min = inst_cam.masked_fill(
-                    ~mask_chunk, 1e9
-                )  # (batch_size, chunk_size)
+                # Rank instances by their strongest class activation.
+                scores = (
+                    inst_cam if self.num_outputs == 1 else inst_cam.max(dim=-1).values
+                )
+                inst_cam_max = (
+                    scores.masked_fill(~mask_chunk, -1e9)
+                    if mask_chunk is not None
+                    else scores
+                )
+                inst_cam_min = (
+                    scores.masked_fill(~mask_chunk, 1e9)
+                    if mask_chunk is not None
+                    else scores
+                )
 
                 sort_idx_max = torch.sort(inst_cam_max, 1, descending=True)[
                     1
@@ -189,7 +203,9 @@ class DTFDMIL(MILModel):
             pseudo_feat_list.append(pseudo_feat)
 
         # Concatenate pseudo predictions from all groups
-        pseudo_pred = torch.cat(pseudo_pred_list, dim=1)  # (batch_size, n_groups)
+        pseudo_pred = squeeze_binary_logits(
+            torch.stack(pseudo_pred_list, dim=1), self.num_outputs
+        )  # (batch_size, n_groups[, n_outputs])
         pseudo_feat = torch.cat(
             pseudo_feat_list, dim=1
         )  # (batch_size, n_groups, k, feat_dim); k = 2*chunk_size or chunk_size or 1
@@ -199,7 +215,7 @@ class DTFDMIL(MILModel):
 
         pseudo_z = self.u_attention_pool(pseudo_feat)  # (batch_size, feat_dim)
         Y_pred = self.u_classifier(pseudo_z)  # (batch_size, 1)
-        Y_pred = Y_pred.squeeze(-1)  # (batch_size,)
+        Y_pred = squeeze_binary_logits(Y_pred, self.num_outputs)
 
         if return_inst_cam:
             inst_cam = torch.cat(inst_cam_list, dim=1)  # (batch_size, bag_size)
@@ -234,7 +250,7 @@ class DTFDMIL(MILModel):
             mask: Mask of shape `(batch_size, bag_size)`.
 
         Returns:
-            Y_pred: Bag label logits of shape `(batch_size,)`.
+            Y_pred: Bag label logits of shape `(batch_size,)` for binary classification or `(batch_size, n_outputs)` for multiclass classification.
             loss_dict: Dictionary containing the loss value.
         """
         Y_pred, pseudo_pred = self.forward(
@@ -242,9 +258,19 @@ class DTFDMIL(MILModel):
         )  # (batch_size,], [batch_size, n_groups]
         n_groups = pseudo_pred.size(1)
         crit_name = self.criterion.__class__.__name__
-        crit_loss_t1 = self.criterion(Y_pred, Y.float())
+        crit_loss_t1 = compute_criterion_loss(
+            self.criterion, Y_pred, Y, self.num_outputs
+        )
         Y_repeat = Y.unsqueeze(1).repeat(1, n_groups)  # (batch_size, num_groups]
-        crit_loss_t2 = self.criterion(pseudo_pred, Y_repeat.float()).mean()
+        if self.num_outputs == 1:
+            crit_loss_t2 = self.criterion(pseudo_pred, Y_repeat.float()).mean()
+        else:
+            crit_loss_t2 = compute_criterion_loss(
+                self.criterion,
+                pseudo_pred.reshape(-1, self.num_outputs),
+                Y_repeat,
+                self.num_outputs,
+            ).mean()
         return Y_pred, {
             f"{crit_name}_t1": crit_loss_t1,
             f"{crit_name}_t2": crit_loss_t2,
@@ -265,7 +291,7 @@ class DTFDMIL(MILModel):
             return_inst_pred: If `True`, returns instance labels predictions, in addition to bag label predictions.
 
         Returns:
-            Y_pred: Bag label logits of shape `(batch_size,)`.
+            Y_pred: Bag label logits of shape `(batch_size,)` for binary classification or `(batch_size, n_outputs)` for multiclass classification.
             y_inst_pred: If `return_inst_pred=True`, returns instance labels predictions of shape `(batch_size, bag_size)`.
         """
         return self.forward(X, mask, return_inst_cam=return_inst_pred)

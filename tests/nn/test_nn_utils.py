@@ -107,8 +107,7 @@ def test_delta():
 def test_smooth_top1_svm():
     loss_fn = SmoothTop1SVM(n_classes=4)
     x = torch.randn(2, 4)
-    y = torch.tensor([1, 2])
-    # one hot encoding
-    y = torch.nn.functional.one_hot(y, num_classes=4)
+    # Match the column-shaped class indices used by the release CLAM loss.
+    y = torch.tensor([[1], [2]])
     result = loss_fn(x, y)
     assert result.shape == ()

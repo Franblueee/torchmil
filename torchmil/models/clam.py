@@ -1,6 +1,11 @@
 import torch
 
-from .mil_model import MILModel
+from .mil_model import (
+    MILModel,
+    compute_criterion_loss,
+    init_criterion,
+    squeeze_binary_logits,
+)
 from torchmil.nn import AttentionPool
 from torchmil.nn.utils import get_feat_dim, LazyLinear, SmoothTop1SVM
 
@@ -65,10 +70,8 @@ class CLAM_SB(MILModel):
             criterion: Loss function. By default, Binary Cross-Entropy loss from logits.
         """
         super().__init__()
-        if n_outputs > 1:
-            raise ValueError("CLAM_SB only supports binary classification (n_outputs=1).")
         self.num_outputs = n_outputs
-        self.criterion = criterion
+        self.criterion = init_criterion(n_outputs, criterion)
         self.feat_ext = feat_ext
         self.k_sample = k_sample
 
@@ -82,7 +85,7 @@ class CLAM_SB(MILModel):
         )
         self.classifier = LazyLinear(feat_dim, n_outputs)
         self.inst_classifiers = torch.nn.ModuleList(
-            [LazyLinear(feat_dim, 2) for i in range(2)]
+            [LazyLinear(feat_dim, 2) for i in range(max(2, n_outputs))]
         )
         if inst_loss_name == "SmoothTop1SVM":
             self.inst_loss_fn = SmoothTop1SVM(n_classes=2)
@@ -167,12 +170,9 @@ class CLAM_SB(MILModel):
         all_instances = torch.cat([top_p, top_n], dim=0)  # (2 * k_sample, feat_dim)
         logits = classifier(all_instances)  # (2 * k_sample, 2)
         all_preds = torch.topk(logits, 1, dim=1)[1]  # (2 * k_sample,)
-        if isinstance(self.inst_loss_fn, SmoothTop1SVM):
-            instance_loss = self.inst_loss_fn(logits.float(), all_targets)
-        else:
-            instance_loss = self.inst_loss_fn(
-                logits.float(), torch.nn.functional.one_hot(all_targets, 2).float()
-            )
+        instance_loss = self.inst_loss_fn(
+            logits.float(), all_targets.unsqueeze(-1).float()
+        )
         return instance_loss, all_preds, all_targets
 
     def inst_eval_out(
@@ -213,12 +213,9 @@ class CLAM_SB(MILModel):
         p_targets = self.create_negative_targets(k_sample, device)  # (k_sample,)
         logits = classifier(top_p)  # (k_sample, 2)
         p_preds = torch.topk(logits, 1, dim=1)[1]  # (k_sample,)
-        if isinstance(self.inst_loss_fn, SmoothTop1SVM):
-            instance_loss = self.inst_loss_fn(logits.float(), p_targets)
-        else:
-            instance_loss = self.inst_loss_fn(
-                logits.float(), torch.nn.functional.one_hot(p_targets, 2).float()
-            )  # (k_sample,)
+        instance_loss = self.inst_loss_fn(
+            logits.float(), p_targets.unsqueeze(-1).float()
+        )  # (k_sample,)
         return instance_loss, p_preds, p_targets
 
     def compute_inst_loss(
@@ -246,24 +243,22 @@ class CLAM_SB(MILModel):
 
         for i in range(batch_size):
             label = int(labels[i].item())
-            if label == 0:
-                in_idx = 0
-                out_idx = 1
-            else:
-                in_idx = 1
-                out_idx = 0
             inst_loss_in, _, _ = self.inst_eval(
                 att[i],
                 emb[i],
-                self.inst_classifiers[in_idx],
+                self.inst_classifiers[label],
                 mask[i] if mask is not None else None,
             )
-            inst_loss_out, _, _ = self.inst_eval_out(
-                att[i],
-                emb[i],
-                self.inst_classifiers[out_idx],
-                mask[i] if mask is not None else None,
-            )
+            inst_loss_out = 0.0
+            for class_idx, classifier in enumerate(self.inst_classifiers):
+                if class_idx != label:
+                    loss, _, _ = self.inst_eval_out(
+                        att[i],
+                        emb[i],
+                        classifier,
+                        mask[i] if mask is not None else None,
+                    )
+                    inst_loss_out = inst_loss_out + loss
 
             sum_inst_loss += inst_loss_in + inst_loss_out
         return sum_inst_loss
@@ -285,7 +280,7 @@ class CLAM_SB(MILModel):
             return_emb: If True, returns embeddings in addition to `Y_pred`.
 
         Returns:
-            Y_pred: Bag label logits of shape `(batch_size,)`.
+            Y_pred: Bag label logits of shape `(batch_size,)` for binary classification or `(batch_size, n_outputs)` for multiclass classification.
             att: Only returned when `return_att=True`. Attention values (before normalization) of shape (batch_size, bag_size).
             emb: Only returned when `return_emb=True`. Embeddings of shape (batch_size, bag_size, feat_dim).
         """
@@ -296,7 +291,7 @@ class CLAM_SB(MILModel):
             X, mask, return_att=True
         )  # z: (batch_size, D), f: (batch_size, bag_size)
 
-        Y_pred = self.classifier(z).squeeze(1)  # (batch_size,)
+        Y_pred = squeeze_binary_logits(self.classifier(z), self.num_outputs)
 
         if return_emb:
             if return_att:
@@ -320,11 +315,11 @@ class CLAM_SB(MILModel):
             mask: Mask of shape `(batch_size, bag_size)`.
 
         Returns:
-            Y_pred: Bag label logits of shape `(batch_size,)`.
+            Y_pred: Bag label logits of shape `(batch_size,)` for binary classification or `(batch_size, n_outputs)` for multiclass classification.
             loss_dict: Dictionary containing the loss value.
         """
         Y_pred, att, emb = self.forward(X, mask, return_att=True, return_emb=True)
-        crit_loss = self.criterion(Y_pred.float(), Y.float().view_as(Y_pred))
+        crit_loss = compute_criterion_loss(self.criterion, Y_pred, Y, self.num_outputs)
         crit_name = self.criterion.__class__.__name__
         inst_loss = self.compute_inst_loss(att, emb, Y)
 
@@ -341,7 +336,7 @@ class CLAM_SB(MILModel):
             mask: Mask of shape `(batch_size, bag_size)`.
 
         Returns:
-            Y_pred: Predicted bag labels of shape `(batch_size,)`.
+            Y_pred: Predicted bag logits of shape `(batch_size,)` for binary classification or `(batch_size, n_outputs)` for multiclass classification.
             y_inst_pred: Predicted instance labels of shape `(batch_size, bag_size)`. Only returned when `return_inst_pred=True`.
         """
         return self.forward(X, mask, return_att=return_inst_pred)

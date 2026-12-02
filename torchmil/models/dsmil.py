@@ -2,7 +2,12 @@ import torch
 import torch.nn as nn
 import numpy as np
 
-from torchmil.models.mil_model import MILModel
+from torchmil.models.mil_model import (
+    MILModel,
+    compute_criterion_loss,
+    init_criterion,
+    squeeze_binary_logits,
+)
 from torchmil.nn.utils import get_feat_dim, masked_softmax
 
 
@@ -65,10 +70,8 @@ class DSMIL(MILModel):
             criterion: Loss function. By default, Binary Cross-Entropy loss from logits.
         """
         super(DSMIL, self).__init__()
-        if n_outputs > 1:
-            raise ValueError("DSMIL only supports binary classification (n_outputs=1).")
         self.num_outputs = n_outputs
-        self.criterion = criterion
+        self.criterion = init_criterion(n_outputs, criterion)
         self.feat_ext = feat_ext
 
         feat_dim = get_feat_dim(feat_ext, in_shape)
@@ -90,7 +93,7 @@ class DSMIL(MILModel):
         else:
             self.v_nn = nn.Identity()
 
-        self.inst_classifier = nn.Linear(feat_dim, 1)
+        self.inst_classifier = nn.Linear(feat_dim, n_outputs)
         self.bag_classifier = nn.Linear(feat_dim, n_outputs)
 
     def forward(
@@ -110,9 +113,9 @@ class DSMIL(MILModel):
             return_inst_pred: If True, returns instance label logits in addition to `Y_pred`.
 
         Returns:
-            Y_pred: Bag label logits of shape `(batch_size,)`.
-            att: Only returned when `return_att=True`. Attention values (before normalization) of shape (batch_size, bag_size).
-            y_pred: Only returned when `return_inst_pred=True`. Instance label logits of shape `(batch_size, bag_size)`.
+            Y_pred: Bag label logits of shape `(batch_size,)` for binary classification or `(batch_size, n_outputs)` for multiclass classification.
+            att: Only returned when `return_att=True`. Attention values (before normalization) of shape `(batch_size, bag_size, n_outputs)`.
+            y_pred: Only returned when `return_inst_pred=True`. Instance logits of shape `(batch_size, bag_size)` for binary classification or `(batch_size, bag_size, n_outputs)` for multiclass classification.
         """
 
         if mask is not None:
@@ -120,7 +123,7 @@ class DSMIL(MILModel):
 
         X = self.feat_ext(X)  # (batch_size, bag_size, feat_dim)
 
-        y_logits = self.inst_classifier(X)  # (batch_size, bag_size, 1)
+        y_logits = self.inst_classifier(X)  # (batch_size, bag_size, n_outputs)
 
         V = self.v_nn(X)  # (batch_size, bag_size, feat_dim)
         Q = self.q_nn(X)  # (batch_size, bag_size, att_dim)
@@ -128,34 +131,31 @@ class DSMIL(MILModel):
         # sort class scores along the instance dimension
         indices_max = torch.sort(y_logits, 1, descending=True)[
             1
-        ]  # (batch_size, bag_size, 1)
-        idx_max = indices_max[:, 0, :]  # (batch_size, 1)
+        ]  # (batch_size, bag_size, n_outputs)
+        idx_max = indices_max[:, 0, :]  # (batch_size, n_outputs)
         idx_max = idx_max.unsqueeze(-1).expand(
             -1, -1, Q.size(-1)
-        )  # (batch_size, 1, att_dim)
+        )  # (batch_size, n_outputs, att_dim)
 
         # compute queries of critical instances
-        Q_max = torch.gather(Q, 1, idx_max)  # (batch_size, 1, att_dim)
+        Q_max = torch.gather(Q, 1, idx_max)  # (batch_size, n_outputs, att_dim)
 
         # compute inner product of Q to each entry of q_max
-        A = torch.bmm(Q, Q_max.transpose(1, 2))  # (batch_size, bag_size, 1)
+        A = torch.bmm(Q, Q_max.transpose(1, 2))  # (batch_size, bag_size, n_outputs)
 
         # scale and normalize the attention scores
         scale = np.sqrt(Q_max.size(-1))
         A = A / scale
 
-        A = masked_softmax(A, mask)  # (batch_size, bag_size, 1)
+        A = masked_softmax(A, mask)  # (batch_size, bag_size, n_outputs)
 
         # compute bag representation
-        z = torch.bmm(A.transpose(1, 2), V)  # (batch_size, 1, feat_dim)
+        z = torch.bmm(A.transpose(1, 2), V)  # (batch_size, n_outputs, feat_dim)
 
-        Y_pred = self.bag_classifier(z)  # (batch_size, 1, n_outputs)
-        if self.num_outputs == 1:
-            Y_pred = Y_pred.squeeze(1).squeeze(-1)  # (batch_size,)
-        else:
-            Y_pred = Y_pred.squeeze(1)  # (batch_size, n_outputs)
-
-        y_logits = y_logits.squeeze(-1)  # (batch_size, bag_size)
+        # Each class uses the bag representation from its own critical instance.
+        Y_pred = self.bag_classifier(z).diagonal(dim1=1, dim2=2)
+        Y_pred = squeeze_binary_logits(Y_pred, self.num_outputs)
+        y_logits = squeeze_binary_logits(y_logits, self.num_outputs)
 
         if return_att:
             if return_inst_pred:
@@ -183,16 +183,16 @@ class DSMIL(MILModel):
             mask: Mask of shape `(batch_size, bag_size)`.
 
         Returns:
-            Y_pred: Bag label logits of shape `(batch_size,)`.
+            Y_pred: Bag label logits of shape `(batch_size,)` for binary classification or `(batch_size, n_outputs)` for multiclass classification.
             loss_dict: Dictionary containing the loss value.
 
         """
         Y_pred, y_pred = self.forward(X, mask, return_inst_pred=True)
         max_pred, _ = torch.max(y_pred, 1)  # (batch_size,)
         bag_pred = 0.5 * (Y_pred + max_pred)  # (batch_size,)
-        crit_loss = self.criterion(Y_pred.float(), Y.float().view_as(Y_pred))
+        crit_loss = compute_criterion_loss(self.criterion, Y_pred, Y, self.num_outputs)
         crit_name = self.criterion.__class__.__name__
-        max_loss = self.criterion(max_pred.float(), Y.float().view_as(max_pred))
+        max_loss = compute_criterion_loss(self.criterion, max_pred, Y, self.num_outputs)
         return bag_pred, {crit_name: crit_loss, f"{crit_name}_max": max_loss}
 
     def predict(
@@ -207,7 +207,7 @@ class DSMIL(MILModel):
             return_inst_pred: If `True`, returns instance labels predictions, in addition to bag label predictions.
 
         Returns:
-            Y_pred: Bag label logits of shape `(batch_size,)`.
+            Y_pred: Bag label logits of shape `(batch_size,)` for binary classification or `(batch_size, n_outputs)` for multiclass classification.
             y_inst_pred: If `return_inst_pred=True`, returns instance labels predictions of shape `(batch_size, bag_size)`.
         """
         Y_pred, y_logits_pred = self.forward(X, mask, return_inst_pred=True)

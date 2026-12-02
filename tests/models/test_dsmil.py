@@ -101,14 +101,8 @@ def test_with_different_criterion():
     assert "MSELoss" in loss_dict
 
 
-def test_dsmil_rejects_multiclass():
-    X = torch.randn(2, 10, 5)  # batch_size, bag_size, feat_dim
-    mask = torch.ones(2, 10)
-
-    model_binary = DSMIL(in_shape=(10, 5), n_outputs=1)
-    assert model_binary.num_outputs == 1
-    Y_pred = model_binary(X, mask)
-    assert Y_pred.shape == (2,)
-
-    with pytest.raises(ValueError, match="only supports binary classification"):
-        DSMIL(in_shape=(10, 5), n_outputs=3)
+def test_dsmil_supports_multiclass():
+    X = torch.randn(2, 10, 5)
+    model = DSMIL(in_shape=(5,), n_outputs=3)
+    assert model.num_outputs == 3
+    assert model(X).shape == (2, 3)

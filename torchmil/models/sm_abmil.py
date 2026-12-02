@@ -2,7 +2,12 @@ from typing import Union
 
 import torch
 
-from torchmil.models.mil_model import MILModel, compute_criterion_loss, init_criterion, squeeze_binary_logits
+from torchmil.models.mil_model import (
+    MILModel,
+    compute_criterion_loss,
+    init_criterion,
+    squeeze_binary_logits,
+)
 
 from torchmil.nn import SmAttentionPool
 
@@ -71,8 +76,7 @@ class SmABMIL(MILModel):
             sm_where=sm_where,
             spectral_norm=spectral_norm,
         )
-        self.classifier = torch.nn.Linear(feat_dim, n_outputs)
-        self.last_layer = self.classifier
+        self.last_layer = torch.nn.Linear(feat_dim, n_outputs)
 
         self.criterion = init_criterion(n_outputs, criterion)
 
@@ -106,7 +110,7 @@ class SmABMIL(MILModel):
         else:
             Z = out_pool  # (batch_size, feat_dim)
 
-        Y_pred = self.classifier(Z)  # (batch_size, 1)
+        Y_pred = self.last_layer(Z)  # (batch_size, n_outputs)
         Y_pred = squeeze_binary_logits(Y_pred, self.num_outputs)
 
         if return_att:
