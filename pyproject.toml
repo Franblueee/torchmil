@@ -24,7 +24,8 @@ dependencies = [
   "scipy",
   "tqdm",
   "numpy",
-  "h5py"
+  "h5py",
+  "pandas"
 ]
 description = "Deep Multiple Instance Learning library for Pytorch"
 keywords = [

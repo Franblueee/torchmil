@@ -10,7 +10,6 @@ This list is constantly updated with new datasets and examples, feel free to con
 - [Processed MIL Dataset](processed_mil_dataset.md)
 - [Toy Dataset](toy_dataset.md)
 - [CT Scan Dataset](ctscan_dataset.md)
-- [WSI Dataset](wsi_dataset.md)
 - [Trident WSI Dataset](trident_wsi_dataset.md)
 - [Binary classification Dataset](binary_classification_dataset.md)
 - [Video Classification Dataset](video_classification_dataset.md)
