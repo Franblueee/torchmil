@@ -2,8 +2,11 @@
 
 Run with: python -m pytest -q tests/models/test_release_compatibility.py
 The release is read from the local Git tag; no checkout or download is needed.
+Uses small generated fixtures, independently seeded in isolated release/current
+processes, without external datasets or network access. Checks parameter and input
+gradients, Adam state, instance predictions, checkpoint roundtrips and prototypes.
 CLAM's instance objective intentionally follows the official implementation now;
-only its initial state, forward outputs and attention retain exact compatibility.
+its inference and bag-classification objective retain exact compatibility.
 """
 
 import io
@@ -106,7 +109,16 @@ def test_binary_matches_release(release_results, name, seed, batch_size, n_outpu
     actual = binary_snapshot(name, seed, batch_size, n_outputs)
     expected = release_results[(name, seed, batch_size)]
     if name == "CLAM_SB":
-        for key in ("initial_state", "eval_forward", "attention"):
+        for key in (
+            "initial_state", "eval_forward", "attention", "instance_predictions",
+            "train_prediction", "bag_loss_gradients", "prediction_after_step",
+            "predict_after_step", "checkpoint_prediction",
+        ):
             assert_exact(actual[key], expected[key], f"{name}/{key}")
+        assert_exact(
+            actual["losses"]["BCEWithLogitsLoss"],
+            expected["losses"]["BCEWithLogitsLoss"],
+            f"{name}/bag_loss",
+        )
     else:
         assert_exact(actual, expected, name)

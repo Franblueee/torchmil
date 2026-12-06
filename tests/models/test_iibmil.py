@@ -81,3 +81,40 @@ def test_iibmil_supports_multiclass(sample_iibmil_data):
     model = IIBMIL(in_shape=input_shape, n_outputs=3)
     assert model.num_outputs == 3
     assert model(X, mask).shape == (2, 3)
+
+
+@pytest.mark.parametrize("n_outputs", [1, 2, 3])
+@pytest.mark.parametrize("masked", [False, True])
+def test_prototype_selection_uses_binary_logits_or_multiclass_probabilities(
+    monkeypatch, n_outputs, masked
+):
+    model = IIBMIL(in_shape=(4,), att_dim=4, n_outputs=n_outputs)
+    embeddings = torch.arange(44, dtype=torch.float32).reshape(1, 11, 4)
+    mask = torch.ones(1, 11, dtype=torch.bool) if masked else None
+    if masked:
+        mask[0, -1] = False
+    if n_outputs == 1:
+        logits = torch.arange(11, dtype=torch.float32).reshape(1, 11)
+        # Preserve the existing binary high/low-logit prototype ordering.
+        expected_indices = [9 if masked else 10, 0]
+    else:
+        logits = torch.zeros(1, 11, n_outputs)
+        # The largest raw logits are uninformative: every class has the same score.
+        logits[0, 0, :] = 100
+        for class_idx in range(n_outputs):
+            logits[0, class_idx + 1, :] = -1
+            logits[0, class_idx + 1, class_idx] = 2
+        logits[0, -1, :] = -2
+        logits[0, -1, 0] = 3
+        expected_indices = [1 if masked else 10, *range(2, n_outputs + 1)]
+
+    def forward(*args, **kwargs):
+        return torch.zeros(1), logits, embeddings
+
+    monkeypatch.setattr(model, "forward", forward)
+    with torch.no_grad():
+        # There are 10 or 11 valid instances, so the top 10% selects one per class.
+        model.update_prototypes(embeddings, mask, proto_m=0.0)
+    torch.testing.assert_close(
+        model.prototypes, embeddings[0, expected_indices], rtol=0, atol=0
+    )
