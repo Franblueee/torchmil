@@ -2,7 +2,12 @@ from typing import Union
 
 import torch
 
-from .mil_model import MILModel, compute_criterion_loss, init_criterion, squeeze_binary_logits
+from .mil_model import (
+    MILModel,
+    compute_criterion_loss,
+    init_criterion,
+    squeeze_binary_logits,
+)
 
 from torchmil.nn import SmAttentionPool, SmTransformerEncoder
 

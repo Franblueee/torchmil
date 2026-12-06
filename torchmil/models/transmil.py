@@ -4,7 +4,11 @@ import numpy as np
 from torchmil.nn.utils import get_feat_dim
 from torchmil.nn import NystromTransformerLayer
 from torchmil.models import MILModel
-from torchmil.models.mil_model import compute_criterion_loss, init_criterion, squeeze_binary_logits
+from torchmil.models.mil_model import (
+    compute_criterion_loss,
+    init_criterion,
+    squeeze_binary_logits,
+)
 
 
 class PPEG(torch.nn.Module):

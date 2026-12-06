@@ -1,7 +1,11 @@
 import torch
 
 from torchmil.nn import ChebConv
-from torchmil.models.mil_model import compute_criterion_loss, init_criterion, squeeze_binary_logits
+from torchmil.models.mil_model import (
+    compute_criterion_loss,
+    init_criterion,
+    squeeze_binary_logits,
+)
 
 from torchmil.nn.utils import get_feat_dim, LazyLinear, masked_softmax
 

@@ -377,9 +377,8 @@ class TestTridentWSIDatasetCSVLabels:
         missing_name = config["wsi_names"][0]
         labels = pd.read_csv(config["labels_path"])
         labels = labels[
-            labels[config["wsi_name_col"]].apply(
-                lambda name: name.rsplit(".", 1)[0]
-            ) != missing_name
+            labels[config["wsi_name_col"]].apply(lambda name: name.rsplit(".", 1)[0])
+            != missing_name
         ]
         labels.to_csv(config["labels_path"], index=False)
         with pytest.raises(ValueError, match=f"Label for '{missing_name}' not found"):

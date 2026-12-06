@@ -1,6 +1,11 @@
 import torch
 
-from .mil_model import MILModel, compute_criterion_loss, init_criterion, squeeze_binary_logits
+from .mil_model import (
+    MILModel,
+    compute_criterion_loss,
+    init_criterion,
+    squeeze_binary_logits,
+)
 from torchmil.nn import AttentionPool, LazyLinear
 from torchmil.nn.utils import get_feat_dim
 from torchmil.nn import VariationalAutoEncoderMIL

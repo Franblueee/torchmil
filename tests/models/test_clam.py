@@ -127,9 +127,7 @@ def test_clam_sb_official_instance_objective(n_outputs, subtyping):
     mask = torch.tensor([[True, True, True, False]])
     label = torch.tensor([1])
 
-    expected, _, _ = model.inst_eval(
-        att[0], emb[0], model.inst_classifiers[1], mask[0]
-    )
+    expected, _, _ = model.inst_eval(att[0], emb[0], model.inst_classifiers[1], mask[0])
     if subtyping:
         for class_idx in (0, 2) if n_outputs == 3 else (0,):
             out_loss, _, _ = model.inst_eval_out(
