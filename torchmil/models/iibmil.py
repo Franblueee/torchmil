@@ -199,8 +199,9 @@ class IIBMIL(torch.nn.Module):
 
         k = y_pred.shape[0] // 10
         if self.num_outputs > 1:
+            probabilities = torch.softmax(y_pred, dim=1)
             for class_idx in range(self.num_outputs):
-                indices = torch.topk(y_pred[:, class_idx], k).indices
+                indices = torch.topk(probabilities[:, class_idx], k).indices
                 for embedding in X_enc[indices]:
                     self.prototypes[class_idx] = (
                         self.prototypes[class_idx] * proto_m + (1 - proto_m) * embedding
