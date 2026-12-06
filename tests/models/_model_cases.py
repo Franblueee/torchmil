@@ -1,7 +1,6 @@
-"""Small deterministic model cases shared by multiclass and release checks."""
+"""Small deterministic model cases for multiclass tests."""
 
 import inspect
-import io
 import random
 
 import numpy as np
@@ -85,76 +84,3 @@ def call_with_inputs(method, inputs, **extra):
         k: v for k, v in inputs.items() if k in inspect.signature(method).parameters
     }
     return method(**kwargs, **extra)
-
-
-def snapshot(value):
-    if isinstance(value, torch.Tensor):
-        return value.detach().clone()
-    if isinstance(value, dict):
-        return {key: snapshot(val) for key, val in value.items()}
-    if isinstance(value, (tuple, list)):
-        return tuple(snapshot(val) for val in value)
-    return value
-
-
-def binary_snapshot(name, seed, batch_size, n_outputs=None):
-    model, inputs = make_case(name, seed, batch_size, n_outputs)
-    inputs["X"].requires_grad_(True)
-    model.eval()
-    seed_all(seed + 2000)
-    result = {"eval_forward": snapshot(call_with_inputs(model.forward, inputs))}
-    result["initial_state"] = snapshot(model.state_dict())
-    seed_all(seed + 2002)
-    result["instance_predictions"] = snapshot(
-        call_with_inputs(model.predict, inputs, return_inst_pred=True)
-    )
-    if "return_att" in inspect.signature(model.forward).parameters:
-        seed_all(seed + 2001)
-        result["attention"] = snapshot(
-            call_with_inputs(model.forward, inputs, return_att=True)
-        )
-    model.train()
-    seed_all(seed + 3000)
-    prediction, losses = call_with_inputs(model.compute_loss, inputs)
-    result["train_prediction"] = snapshot(prediction)
-    result["losses"] = snapshot(losses)
-    total_loss = sum(losses.values()).sum()
-    result["total_loss"] = snapshot(total_loss)
-    if name == "CLAM_SB":
-        parameters = dict(model.named_parameters())
-        bag_loss = losses[model.criterion.__class__.__name__].sum()
-        gradients = torch.autograd.grad(
-            bag_loss, tuple(parameters.values()), retain_graph=True, allow_unused=True
-        )
-        result["bag_loss_gradients"] = snapshot(dict(zip(parameters, gradients)))
-    total_loss.backward()
-    result["gradients"] = {key: snapshot(p.grad) for key, p in model.named_parameters()}
-    result["input_gradient"] = snapshot(inputs["X"].grad)
-    assert result["input_gradient"] is not None, name
-    assert torch.isfinite(result["input_gradient"]).all(), name
-    gradients = [gradient for gradient in result["gradients"].values() if gradient is not None]
-    assert gradients and all(torch.isfinite(gradient).all() for gradient in gradients), name
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
-    optimizer.step()
-    result["updated_state"] = snapshot(model.state_dict())
-    result["optimizer_state"] = snapshot(optimizer.state_dict())
-    model.eval()
-    seed_all(seed + 4000)
-    result["prediction_after_step"] = snapshot(call_with_inputs(model.forward, inputs))
-    seed_all(seed + 4001)
-    result["predict_after_step"] = snapshot(call_with_inputs(model.predict, inputs))
-    checkpoint = io.BytesIO()
-    torch.save(model.state_dict(), checkpoint)
-    checkpoint.seek(0)
-    restored, _ = make_case(name, seed, batch_size, n_outputs)
-    restored.load_state_dict(torch.load(checkpoint, weights_only=True), strict=True)
-    restored.eval()
-    seed_all(seed + 4000)
-    result["checkpoint_prediction"] = snapshot(call_with_inputs(restored.forward, inputs))
-    assert torch.equal(result["checkpoint_prediction"], result["prediction_after_step"]), name
-    if name == "IIBMIL":
-        seed_all(seed + 5000)
-        with torch.no_grad():
-            model.update_prototypes(inputs["X"], inputs["mask"])
-        result["updated_prototypes"] = snapshot(model.prototypes)
-    return result
