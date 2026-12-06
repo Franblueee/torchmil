@@ -116,3 +116,50 @@ def test_clam_sb_supports_multiclass(features, mask):
     model = CLAM_SB(in_shape=(10,), n_outputs=3)
     assert model.num_outputs == 3
     assert model(features, mask).shape == (2, 3)
+
+
+@pytest.mark.parametrize("n_outputs", [1, 3])
+@pytest.mark.parametrize("subtyping", [False, True])
+def test_clam_sb_official_instance_objective(n_outputs, subtyping):
+    model = CLAM_SB(in_shape=(10,), n_outputs=n_outputs, subtyping=subtyping)
+    att = torch.tensor([[0.1, 0.9, 0.3, 0.7]])
+    emb = torch.randn(1, 4, 10)
+    mask = torch.tensor([[True, True, True, False]])
+    label = torch.tensor([1])
+
+    expected, _, _ = model.inst_eval(
+        att[0], emb[0], model.inst_classifiers[1], mask[0]
+    )
+    if subtyping:
+        for class_idx in (0, 2) if n_outputs == 3 else (0,):
+            out_loss, _, _ = model.inst_eval_out(
+                att[0], emb[0], model.inst_classifiers[class_idx], mask[0]
+            )
+            expected = expected + out_loss
+        expected = expected / len(model.inst_classifiers)
+
+    actual = model.compute_inst_loss(att, emb, label, mask)
+    torch.testing.assert_close(actual, expected)
+    # Duplicating a bag must not change its weight relative to the bag-level loss.
+    duplicated = model.compute_inst_loss(
+        att.repeat(2, 1), emb.repeat(2, 1, 1), label.repeat(2), mask.repeat(2, 1)
+    )
+    torch.testing.assert_close(duplicated, actual)
+    actual.backward()
+    for class_idx, classifier in enumerate(model.inst_classifiers):
+        assert all(
+            (parameter.grad is not None) == (subtyping or class_idx == 1)
+            for parameter in classifier.parameters()
+        )
+
+
+def test_clam_sb_subtyping_disabled_by_default(monkeypatch):
+    model = CLAM_SB(in_shape=(10,), n_outputs=3)
+    assert model.subtyping is False
+
+    def unexpected_out_of_class(*args, **kwargs):
+        pytest.fail("Out-of-class supervision must be opt-in")
+
+    monkeypatch.setattr(model, "inst_eval_out", unexpected_out_of_class)
+    _, losses = model.compute_loss(torch.tensor([2]), torch.randn(1, 5, 10))
+    assert torch.isfinite(losses["InstLoss"])

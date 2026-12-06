@@ -20,7 +20,7 @@ class CLAM_SB(MILModel):
 
     **Instance-level regularization.**
     CLAM uses a binary clustering objective during training.
-    For this, in the binary MIL setting, two clustering classifiers are considered: $c_0 \colon \mathbb{R}^D \to \mathbb{R}$ and $c_1 \colon \mathbb{R}^D \to \mathbb{R}$.
+    There is one binary clustering classifier per class (two for a single binary bag output).
     To supervise this objective, the attention values computes by the attention pooling are used to generate *pseudo labels*.
 
     Given an input bag $\mathbf{X} = \left[ \mathbf{x}_1, \ldots, \mathbf{x}_N \right]^\top \in \mathbb{R}^{N \times P}$ with label $Y$ and attention values $\mathbf{f} = \left[ f_1, \ldots, f_N \right]^\top \in \mathbb{R}^{N}$,
@@ -33,16 +33,23 @@ class CLAM_SB(MILModel):
             D_{\text{out}} = \left\{ \mathbf{x}_i \mid f_i \in \text{BottomK}(\mathbf{f}, k) \right\}.
         \end{gather}
 
-    2. The instances in $D_{\text{in}}$ are assigned a pseudo label of 1 for $c_Y$, and a pseudo label of 0 for $c_{1-Y}$.
+    2. The instances in $D_{\text{in}}$ are assigned a pseudo label of 1 for $c_Y$ and, when `subtyping=True`, a pseudo label of 0 for every other class classifier.
     The instances in $D_{\text{out}}$ are assigned a pseudo label of 0 for $c_Y$. The pseudo labels are used to train the clustering classifiers,
 
         \begin{gather}
             \ell_{\text{in}} = \frac{1}{2K} \left( \sum_{\mathbf{x} \in D_{\text{in}}}\ell_{\text{inst}}(c_Y(\mathbf{x}), 1) + \sum_{\mathbf{x} \in D_{\text{out}}}\ell_{\text{inst}}(c_{Y}(\mathbf{x}), 0) \right), \\
-            \ell_{\text{out}} = \frac{1}{K} \sum_{\mathbf{x} \in D_{\text{in}}}\ell_{\text{inst}}(c_{1-Y}(\mathbf{x}), 0),
+            \ell_{\text{out},c} = \frac{1}{K} \sum_{\mathbf{x} \in D_{\text{in}}}\ell_{\text{inst}}(c_c(\mathbf{x}), 0), \quad c \ne Y,
         \end{gather}
 
     where $\ell_{\text{inst}}$ is the instance-level loss function (the default is [SmoothTop1SVM](https://jmlr.csail.mit.edu/papers/volume2/crammer01a/crammer01a.pdf)) and $Y$ is the true bag label.
-    The total instance-level loss is $\ell_{\text{in}} + \ell_{\text{out}}$, which is added to the bag-level loss to train the model.
+    Following the [official implementation](https://github.com/mahmoodlab/CLAM/blob/master/models/model_clam.py),
+    `subtyping=False` (the default) uses only $\ell_{\text{in}}$.
+    With `subtyping=True`, the in-class loss and all out-of-class losses are summed
+    and divided by the number of class classifiers: $(\ell_{\text{in}} + \sum_{c \ne Y}\ell_{\text{out},c}) / C$.
+    There are $C=2$ instance classifiers for a single binary output, otherwise $C=\text{n_outputs}$.
+    Losses are averaged over bags before being added to the bag-level loss.
+    This replaces TorchMIL's previous unconditional sum over classes and bags,
+    including for binary classification.
 
     """
 
@@ -57,6 +64,8 @@ class CLAM_SB(MILModel):
         feat_ext: torch.nn.Module = torch.nn.Identity(),
         n_outputs: int = 1,
         criterion: torch.nn.Module = torch.nn.BCEWithLogitsLoss(),
+        *,
+        subtyping: bool = False,
     ) -> None:
         """
         Arguments:
@@ -68,12 +77,14 @@ class CLAM_SB(MILModel):
             feat_ext: Feature extractor.
             n_outputs: Number of outputs. By default, 1 (binary classification).
             criterion: Loss function. By default, Binary Cross-Entropy loss from logits.
+            subtyping: If True, include out-of-class instance supervision and average over class classifiers. Otherwise, supervise only the true class's instance classifier, as in the official implementation.
         """
         super().__init__()
         self.num_outputs = n_outputs
         self.criterion = init_criterion(n_outputs, criterion)
         self.feat_ext = feat_ext
         self.k_sample = k_sample
+        self.subtyping = subtyping
 
         if in_shape is not None:
             feat_dim = get_feat_dim(feat_ext, in_shape)
@@ -235,7 +246,7 @@ class CLAM_SB(MILModel):
             mask: Mask of shape `(batch_size, bag_size)`. If provided, the attention values are masked before selection.
 
         Returns:
-            inst_loss: Instance loss.
+            inst_loss: Instance loss averaged over bags and, when subtyping is enabled, class classifiers.
         """
 
         sum_inst_loss = 0.0
@@ -250,18 +261,22 @@ class CLAM_SB(MILModel):
                 mask[i] if mask is not None else None,
             )
             inst_loss_out = 0.0
-            for class_idx, classifier in enumerate(self.inst_classifiers):
-                if class_idx != label:
-                    loss, _, _ = self.inst_eval_out(
-                        att[i],
-                        emb[i],
-                        classifier,
-                        mask[i] if mask is not None else None,
-                    )
-                    inst_loss_out = inst_loss_out + loss
+            if self.subtyping:
+                for class_idx, classifier in enumerate(self.inst_classifiers):
+                    if class_idx != label:
+                        loss, _, _ = self.inst_eval_out(
+                            att[i],
+                            emb[i],
+                            classifier,
+                            mask[i] if mask is not None else None,
+                        )
+                        inst_loss_out = inst_loss_out + loss
 
-            sum_inst_loss += inst_loss_in + inst_loss_out
-        return sum_inst_loss
+            bag_loss = inst_loss_in + inst_loss_out
+            if self.subtyping:
+                bag_loss = bag_loss / len(self.inst_classifiers)
+            sum_inst_loss += bag_loss
+        return sum_inst_loss / batch_size
 
     def forward(
         self,

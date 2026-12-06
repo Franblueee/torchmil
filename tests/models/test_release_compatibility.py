@@ -2,6 +2,8 @@
 
 Run with: python -m pytest -q tests/models/test_release_compatibility.py
 The release is read from the local Git tag; no checkout or download is needed.
+CLAM's instance objective intentionally follows the official implementation now;
+only its initial state, forward outputs and attention retain exact compatibility.
 """
 
 import io
@@ -102,4 +104,9 @@ def assert_exact(actual, expected, path=""):
 @pytest.mark.parametrize("n_outputs", [None, 1], ids=["default", "explicit-binary"])
 def test_binary_matches_release(release_results, name, seed, batch_size, n_outputs):
     actual = binary_snapshot(name, seed, batch_size, n_outputs)
-    assert_exact(actual, release_results[(name, seed, batch_size)], name)
+    expected = release_results[(name, seed, batch_size)]
+    if name == "CLAM_SB":
+        for key in ("initial_state", "eval_forward", "attention"):
+            assert_exact(actual[key], expected[key], f"{name}/{key}")
+    else:
+        assert_exact(actual, expected, name)
